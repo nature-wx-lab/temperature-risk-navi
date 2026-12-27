@@ -1,4 +1,4 @@
-import { forecastChartPoints } from "./forecast-axis.mjs";
+import { forecastChartPoints } from "./forecast-axis.mjs?v=20261227b";
 
 const DATA_URL = "./data/climatology_index_1996_2025_s_stations.json";
 const STATION_DATA_URL = "./data/stations/{station_key}.json";
@@ -197,6 +197,19 @@ function baseStats() {
   return state.stationData.stats[period][state.element];
 }
 
+function chartBackgroundStats(points) {
+  const stats = baseStats();
+  const calendarLength = state.data.days.length;
+  const followingDays = (points.at(-1)?.index ?? -1) + 1 - calendarLength;
+  if (followingDays <= 0) return stats;
+
+  const extended = { ...stats };
+  for (const key of ["min", "max", "p10", "p90", "p25", "p75", "mean", "median"]) {
+    extended[key] = stats[key].concat(stats[key].slice(0, followingDays));
+  }
+  return extended;
+}
+
 function selectedYearSeries() {
   return state.stationData.years?.[state.selectedYear]?.[state.element] || null;
 }
@@ -247,11 +260,16 @@ function hasFiniteValues(series) {
 
 function effectiveChartLayers() {
   const forecast = forecastPoints();
+  const calendarLength = state.data.days.length;
+  // Draw the January copy separately so its line never crosses the entire calendar.
+  const january = forecast.filter((point) => point.index >= calendarLength)
+    .map((point) => ({ ...point, index: point.index - calendarLength }));
   return {
     selectedYear: state.viewMode === "year" && hasFiniteValues(selectedYearSeries()),
     currentYear: state.showCurrentYear && hasFiniteValues(currentYearSeries()),
     forecast: forecast.length > 0,
     forecastPoints: forecast,
+    forecastSegments: [forecast, january],
   };
 }
 
@@ -360,7 +378,7 @@ function chartIsZoomed() {
 
 function forecastPoints() {
   if (!state.showForecast) return [];
-  return forecastChartPoints(state.data.days, forecastRows(), forecastStation()?.report_date, currentDateKeyInJapan());
+  return forecastChartPoints(state.data.days, forecastRows(), currentDateKeyInJapan());
 }
 
 function setActiveElementButtons() {
@@ -464,13 +482,12 @@ function chartLegendVisibility(stats, layers, zoom) {
     median: hasVisibleSeriesValue(stats.median, zoom),
     selectedYear: layers.selectedYear && hasVisibleSeriesValue(selectedYearSeries(), zoom),
     currentYear: layers.currentYear && hasVisibleSeriesValue(currentYearSeries(), zoom),
-    forecast: layers.forecast && layers.forecastPoints.some((point) => inVisibleRange(point.index) && finite(point.value)),
-    thresholdMarkers: state.showThresholdMarkers && thresholdMarkerPoints(stats).some((point) => inVisibleRange(point.index)),
+    forecast: layers.forecastSegments.some((segment) => segment.some((point) => inVisibleRange(point.index))),
+    thresholdMarkers: state.showThresholdMarkers && thresholdMarkerPoints(baseStats()).some((point) => inVisibleRange(point.index)),
   };
 }
 
-function updateLegend(stats, layers, zoom) {
-  const visibility = chartLegendVisibility(stats, layers, zoom);
+function updateLegend(visibility) {
   const currentYear = state.stationData?.current_year?.year || state.data?.current_year?.year;
   const hasStats = visibility.range || visibility.p1090 || visibility.p2575 || visibility.mean || visibility.median;
   const hasSeriesOverlays = visibility.selectedYear || visibility.currentYear || visibility.forecast;
@@ -851,8 +868,7 @@ function updateUrl() {
   history.replaceState(null, "", `${location.pathname}?${params.toString()}`);
 }
 
-function collectRangeValues(stats, zoom = chartZoom(), options = {}) {
-  const { includeThreshold = true } = options;
+function collectRangeValues(stats, zoom, forecastSegments, includeThreshold) {
   const start = Math.max(0, Math.floor(zoom.start));
   const end = Math.min(maxDayIndex(), Math.ceil(zoom.end));
   const visible = (array) => (array || []).slice(start, end + 1);
@@ -860,17 +876,15 @@ function collectRangeValues(stats, zoom = chartZoom(), options = {}) {
   if (includeThreshold) values.push(Number(state.threshold));
   if (state.viewMode === "year") values.push(...visible(selectedYearSeries()));
   if (state.showCurrentYear) values.push(...visible(currentYearSeries()));
-  if (state.showForecast) {
-    for (const point of forecastPoints()) {
-      if (point.index >= start && point.index <= end) values.push(point.value, point.lower, point.upper);
-    }
+  for (const point of forecastSegments.flat()) {
+    if (point.index >= start && point.index <= end) values.push(point.value, point.lower, point.upper);
   }
   return values.filter(finite);
 }
 
-function dataRange(stats, zoom = chartZoom()) {
+function dataRange(stats, zoom, forecastSegments) {
   const zoomed = Math.round(zoom.start) > 0 || Math.round(zoom.end) < maxDayIndex();
-  let values = collectRangeValues(stats, zoom, { includeThreshold: !zoomed });
+  let values = collectRangeValues(stats, zoom, forecastSegments, !zoomed);
   if (!values.length) values = [0, Number(state.threshold)].filter(finite);
   let min = Math.min(...values);
   let max = Math.max(...values);
@@ -1049,11 +1063,9 @@ function drawThresholdMarkers(ctx, stats, xOf, yOf) {
   }
 }
 
-function chartPresentation() {
+function chartPresentation(layers, zoom, legendVisibility) {
   const station = currentStation();
   const period = periodMeta(state.viewMode === "stats" ? state.period : state.backgroundPeriod);
-  const layers = effectiveChartLayers();
-  const legendVisibility = chartLegendVisibility(baseStats(), layers, chartZoom());
   const currentYear = state.stationData.current_year?.year || state.data.current_year?.year;
   const currentLabel = currentYear ? `${currentYear}年実況` : "今年実況";
   const focus = [
@@ -1076,7 +1088,6 @@ function chartPresentation() {
   }
   context.push(`目安気温：${Number(state.threshold)}℃`);
   if (chartIsZoomed()) {
-    const zoom = chartZoom();
     const startDay = chartDay(Math.floor(zoom.start));
     const endDay = chartDay(Math.ceil(zoom.end));
     context.push(`表示範囲：${startDay.label}〜${endDay.label}`);
@@ -1116,12 +1127,11 @@ function chartPresentation() {
     context,
     forecastContext,
     legend,
-    layers,
     period,
   };
 }
 
-function chartTitle(presentation = chartPresentation()) {
+function chartTitle(presentation) {
   const background = state.viewMode === "year"
     ? `（背景：${presentation.period.start_year}〜${presentation.period.end_year}年統計）`
     : "";
@@ -1160,11 +1170,13 @@ function drawChartHeader(ctx, width, presentation) {
 function drawChart() {
   if (!state.data) return;
   const { ctx, width, height } = setupCanvas();
-  const stats = baseStats();
+  const layers = effectiveChartLayers();
+  const stats = chartBackgroundStats(layers.forecastPoints);
   const zoom = chartZoom();
-  const range = dataRange(stats, zoom);
-  const presentation = chartPresentation();
-  updateLegend(stats, presentation.layers, zoom);
+  const range = dataRange(stats, zoom, layers.forecastSegments);
+  const visibility = chartLegendVisibility(stats, layers, zoom);
+  const presentation = chartPresentation(layers, zoom, visibility);
+  updateLegend(visibility);
 
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = "#ffffff";
@@ -1262,16 +1274,16 @@ function drawChart() {
     ctx.restore();
   }
 
-  if (presentation.layers.selectedYear) {
+  if (layers.selectedYear) {
     drawLine(ctx, selectedYearSeries() || [], colors.year, 3, xOf, yOf);
   }
-  if (presentation.layers.currentYear) {
+  if (layers.currentYear) {
     drawLine(ctx, currentYearSeries() || [], colors.current, 3.2, xOf, yOf);
   }
-  if (presentation.layers.forecast) {
-    drawForecast(ctx, presentation.layers.forecastPoints, xOf, yOf);
+  for (const segment of layers.forecastSegments) {
+    drawForecast(ctx, segment, xOf, yOf);
   }
-  drawThresholdMarkers(ctx, stats, xOf, yOf);
+  drawThresholdMarkers(ctx, baseStats(), xOf, yOf);
 
   if (state.hoverIndex !== null) {
     const x = xOf(state.hoverIndex);
@@ -1379,7 +1391,8 @@ function nudgeChartScrollbar(direction) {
 }
 
 function forecastAt(index) {
-  return forecastPoints().find((point) => point.index === index);
+  const calendarLength = state.data.days.length;
+  return forecastPoints().find((point) => point.index === index || point.index === index + calendarLength);
 }
 
 function markerLabelsAt(stats, index) {
@@ -1410,25 +1423,20 @@ function renderTooltip(event) {
   const currentValue = valueAt(currentYearSeries(), index);
   const forecast = forecastAt(index);
   const markerLabels = markerLabelsAt(stats, index);
-  const label = forecast ? `${forecast.date.slice(0, 4)}/${day.label}` : day.label;
-  const history = index < state.data.days.length ? `
-    平均 ${formatTemp(valueAt(stats.mean, index))}<br>
-    中央値 ${formatTemp(valueAt(stats.median, index))}<br>
-    10〜90% ${formatTemp(valueAt(stats.p10, index))}〜${formatTemp(valueAt(stats.p90, index))}<br>
-    過去MAX〜MIN ${formatTemp(valueAt(stats.max, index))}〜${formatTemp(valueAt(stats.min, index))}
-    ${state.viewMode === "year" ? `<br>${state.selectedYear}年 ${formatTemp(yearValue)}` : ""}
-    ${state.showCurrentYear ? `<br>${state.data.current_year.year}年実況 ${formatTemp(currentValue)}` : ""}
-    ${markerLabels.length ? `<br>目安日 ${markerLabels.join(" / ")}` : ""}
-  ` : "";
-  if (!history && !forecast) {
-    refs.tooltip.hidden = true;
-    drawChart();
-    return;
-  }
+  const calendarLength = state.data.days.length;
+  const calendarIndex = index % calendarLength;
+  const inCalendar = index < calendarLength;
+  const label = forecast ? `${forecast.date.slice(0, 4)}/${day.label}` : `${inCalendar ? "" : "翌年"}${day.label}`;
   refs.tooltip.innerHTML = `
     <strong>${label}</strong>
-    ${history}
-    ${forecast ? `${history ? "<br>" : ""}2週間気温予報 ${formatTemp(forecast.value)}（${formatTemp(forecast.lower)}〜${formatTemp(forecast.upper)}）` : ""}
+    平均 ${formatTemp(valueAt(stats.mean, calendarIndex))}<br>
+    中央値 ${formatTemp(valueAt(stats.median, calendarIndex))}<br>
+    10〜90% ${formatTemp(valueAt(stats.p10, calendarIndex))}〜${formatTemp(valueAt(stats.p90, calendarIndex))}<br>
+    過去MAX〜MIN ${formatTemp(valueAt(stats.max, calendarIndex))}〜${formatTemp(valueAt(stats.min, calendarIndex))}
+    ${inCalendar && state.viewMode === "year" ? `<br>${state.selectedYear}年 ${formatTemp(yearValue)}` : ""}
+    ${inCalendar && state.showCurrentYear ? `<br>${state.data.current_year.year}年実況 ${formatTemp(currentValue)}` : ""}
+    ${forecast ? `<br>2週間気温予報 ${formatTemp(forecast.value)}（${formatTemp(forecast.lower)}〜${formatTemp(forecast.upper)}）` : ""}
+    ${markerLabels.length ? `<br>目安日 ${markerLabels.join(" / ")}` : ""}
   `;
   refs.tooltip.hidden = false;
   refs.tooltip.style.left = `${Math.min(Math.max(event.clientX - rect.left + 16, 8), rect.width - 250)}px`;
