@@ -1,3 +1,5 @@
+import { forecastChartPoints } from "./forecast-axis.mjs";
+
 const DATA_URL = "./data/climatology_index_1996_2025_s_stations.json";
 const STATION_DATA_URL = "./data/stations/{station_key}.json";
 const FORECAST_URL = "./data/twoweek_latest_s_stations.json";
@@ -103,6 +105,7 @@ const state = {
   hoverIndex: null,
   zoomStart: 0,
   zoomEnd: 365,
+  zoomLimit: 365,
   collapsed: {
     header: false,
     controls: false,
@@ -212,13 +215,15 @@ function forecastStation() {
   return state.forecastData.stations?.[state.stationKey] || null;
 }
 
+const japanDateFormatter = new Intl.DateTimeFormat("en-US", {
+  timeZone: "Asia/Tokyo",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
 function currentDateKeyInJapan(now = new Date()) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Tokyo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(now);
+  const parts = japanDateFormatter.formatToParts(now);
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 }
@@ -245,7 +250,7 @@ function effectiveChartLayers() {
   return {
     selectedYear: state.viewMode === "year" && hasFiniteValues(selectedYearSeries()),
     currentYear: state.showCurrentYear && hasFiniteValues(currentYearSeries()),
-    forecast: state.showForecast && forecastAvailable() && forecast.length > 0,
+    forecast: forecast.length > 0,
     forecastPoints: forecast,
   };
 }
@@ -288,12 +293,14 @@ function formatUpdateHour(value) {
   return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}時`;
 }
 
-function dayKeyIndex() {
-  return new Map(state.data.days.map((day, index) => [day.key, index]));
+function chartDay(index) {
+  const days = state.data.days;
+  return days[index % days.length];
 }
 
 function maxDayIndex() {
-  return Math.max(0, (state.data?.days?.length || 366) - 1);
+  const lastCalendarDay = state.data.days.length - 1;
+  return Math.max(lastCalendarDay, forecastPoints().at(-1)?.index ?? lastCalendarDay);
 }
 
 function chartZoom() {
@@ -324,6 +331,18 @@ function setChartZoom(start, end) {
   }
   state.zoomStart = Math.max(0, nextStart);
   state.zoomEnd = Math.min(maxIndex, nextEnd);
+  state.zoomLimit = maxIndex;
+}
+
+function syncChartZoom() {
+  const limit = maxDayIndex();
+  if (state.zoomLimit === limit) return;
+  const { zoomStart, zoomEnd, zoomLimit } = state;
+  const end = zoomEnd === zoomLimit ? limit : Math.min(zoomEnd, limit);
+  const start = zoomStart === 0 && zoomEnd === zoomLimit ? 0 : end - (zoomEnd - zoomStart);
+  setChartZoom(start, end);
+  state.hoverIndex = null;
+  refs.tooltip.hidden = true;
 }
 
 function resetChartZoom() {
@@ -340,11 +359,8 @@ function chartIsZoomed() {
 }
 
 function forecastPoints() {
-  const lookup = dayKeyIndex();
-  const today = currentDateKeyInJapan();
-  return forecastRows()
-    .map((row) => ({ ...row, index: lookup.get(row.day_key) }))
-    .filter((row) => row.date >= today && Number.isInteger(row.index) && finite(row.value));
+  if (!state.showForecast) return [];
+  return forecastChartPoints(state.data.days, forecastRows(), forecastStation()?.report_date, currentDateKeyInJapan());
 }
 
 function setActiveElementButtons() {
@@ -1061,8 +1077,8 @@ function chartPresentation() {
   context.push(`目安気温：${Number(state.threshold)}℃`);
   if (chartIsZoomed()) {
     const zoom = chartZoom();
-    const startDay = state.data.days[Math.max(0, Math.floor(zoom.start))];
-    const endDay = state.data.days[Math.min(maxDayIndex(), Math.ceil(zoom.end))];
+    const startDay = chartDay(Math.floor(zoom.start));
+    const endDay = chartDay(Math.ceil(zoom.end));
     context.push(`表示範囲：${startDay.label}〜${endDay.label}`);
   }
 
@@ -1145,7 +1161,6 @@ function drawChart() {
   if (!state.data) return;
   const { ctx, width, height } = setupCanvas();
   const stats = baseStats();
-  const days = state.data.days;
   const zoom = chartZoom();
   const range = dataRange(stats, zoom);
   const presentation = chartPresentation();
@@ -1192,18 +1207,28 @@ function drawChart() {
   ctx.textAlign = "left";
   const visibleSpan = zoom.end - zoom.start;
   const tickInterval = visibleSpan <= 45 ? 7 : visibleSpan <= 100 ? 14 : null;
-  for (let i = Math.max(0, Math.floor(zoom.start)); i <= Math.min(days.length - 1, Math.ceil(zoom.end)); i += 1) {
-    if (tickInterval === null && days[i].day !== 1) continue;
-    if (tickInterval !== null && i !== Math.max(0, Math.floor(zoom.start)) && i % tickInterval !== 0) continue;
+  const firstTick = Math.ceil(zoom.start);
+  const yearBoundary = state.data.days.length;
+  for (let i = firstTick; i <= Math.floor(zoom.end); i += 1) {
+    const day = chartDay(i);
+    if (tickInterval === null && day.day !== 1) continue;
+    if (tickInterval !== null && i !== firstTick) {
+      if (i < yearBoundary && yearBoundary <= zoom.end && yearBoundary - i < tickInterval / 2) continue;
+      if ((i < yearBoundary ? i : i - yearBoundary) % tickInterval !== 0) continue;
+    }
     const x = xOf(i);
-    ctx.strokeStyle = [1, 4, 7, 10].includes(days[i].month) ? colors.gridStrong : colors.grid;
-    ctx.lineWidth = [1, 4, 7, 10].includes(days[i].month) ? 1.5 : 1;
+    const strong = day.day === 1 && [1, 4, 7, 10].includes(day.month);
+    ctx.strokeStyle = strong ? colors.gridStrong : colors.grid;
+    ctx.lineWidth = strong ? 1.5 : 1;
     ctx.beginPath();
     ctx.moveTo(x, plot.top);
     ctx.lineTo(x, plot.bottom);
     ctx.stroke();
     ctx.fillStyle = colors.muted;
-    ctx.fillText(tickInterval === null ? `${days[i].month}月` : days[i].label, x + 4, plot.bottom + 22);
+    const label = i === yearBoundary
+      ? (tickInterval === null ? "翌年1月" : "翌年1/1")
+      : (tickInterval === null ? `${day.month}月` : day.label);
+    ctx.fillText(label, Math.min(x + 4, width - ctx.measureText(label).width - 4), plot.bottom + 22);
   }
 
   ctx.save();
@@ -1377,24 +1402,33 @@ function renderTooltip(event) {
     return;
   }
   const ratio = (cssX - plot.left) / plot.width;
-  const index = Math.max(0, Math.min(state.data.days.length - 1, Math.round(plot.zoomStart + ratio * (plot.zoomEnd - plot.zoomStart))));
+  const index = Math.round(plot.zoomStart + ratio * (plot.zoomEnd - plot.zoomStart));
   state.hoverIndex = index;
   const stats = baseStats();
-  const day = state.data.days[index];
+  const day = chartDay(index);
   const yearValue = valueAt(selectedYearSeries(), index);
   const currentValue = valueAt(currentYearSeries(), index);
   const forecast = forecastAt(index);
   const markerLabels = markerLabelsAt(stats, index);
-  refs.tooltip.innerHTML = `
-    <strong>${day.label}</strong>
+  const label = forecast ? `${forecast.date.slice(0, 4)}/${day.label}` : day.label;
+  const history = index < state.data.days.length ? `
     平均 ${formatTemp(valueAt(stats.mean, index))}<br>
     中央値 ${formatTemp(valueAt(stats.median, index))}<br>
     10〜90% ${formatTemp(valueAt(stats.p10, index))}〜${formatTemp(valueAt(stats.p90, index))}<br>
     過去MAX〜MIN ${formatTemp(valueAt(stats.max, index))}〜${formatTemp(valueAt(stats.min, index))}
     ${state.viewMode === "year" ? `<br>${state.selectedYear}年 ${formatTemp(yearValue)}` : ""}
     ${state.showCurrentYear ? `<br>${state.data.current_year.year}年実況 ${formatTemp(currentValue)}` : ""}
-    ${state.showForecast && forecast ? `<br>2週間気温予報 ${formatTemp(forecast.value)}（${formatTemp(forecast.lower)}〜${formatTemp(forecast.upper)}）` : ""}
     ${markerLabels.length ? `<br>目安日 ${markerLabels.join(" / ")}` : ""}
+  ` : "";
+  if (!history && !forecast) {
+    refs.tooltip.hidden = true;
+    drawChart();
+    return;
+  }
+  refs.tooltip.innerHTML = `
+    <strong>${label}</strong>
+    ${history}
+    ${forecast ? `${history ? "<br>" : ""}2週間気温予報 ${formatTemp(forecast.value)}（${formatTemp(forecast.lower)}〜${formatTemp(forecast.upper)}）` : ""}
   `;
   refs.tooltip.hidden = false;
   refs.tooltip.style.left = `${Math.min(Math.max(event.clientX - rect.left + 16, 8), rect.width - 250)}px`;
@@ -1652,6 +1686,7 @@ function updateControlState() {
 }
 
 function renderAll() {
+  syncChartZoom();
   setActiveElementButtons();
   applyCollapsedState();
   setOverlayButtons();
@@ -1838,7 +1873,9 @@ async function init() {
   const z0 = Number(params.get("z0"));
   const z1 = Number(params.get("z1"));
   if (finite(z0) && finite(z1) && z1 > z0) {
-    setChartZoom(z0, z1);
+    const lastCalendarDay = data.days.length - 1;
+    const extension = z1 === lastCalendarDay ? maxDayIndex() - lastCalendarDay : 0;
+    setChartZoom(z0 ? z0 + extension : 0, z1 + extension);
   } else {
     setChartZoom(0, maxDayIndex());
   }
