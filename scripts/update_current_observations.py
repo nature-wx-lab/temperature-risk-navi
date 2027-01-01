@@ -2,9 +2,9 @@
 """Update current-year daily observations for the public static site.
 
 The public site stores current-year observations inside each split station JSON
-file. This updater fetches JMA monthly daily-value pages directly and updates
-only the current-year max/min arrays, without needing the private SQLite DB or
-local cache used to build the historical climatology.
+file. This updater fetches JMA daily values directly, preserves the outgoing
+year as a selectable observation series, and fills the previous December
+after year-end without rebuilding the historical climatology.
 """
 
 from __future__ import annotations
@@ -239,11 +239,32 @@ def blank_series(day_count: int) -> list[float | None]:
     return [None] * day_count
 
 
+def archive_current_year(payload: dict[str, Any], day_count: int) -> None:
+    current = payload["current_year"]
+    year = current["year"]
+    archive = payload.setdefault("years", {}).setdefault(str(year), {"year": year})
+    archive["year"] = year
+    for element in ("max", "min"):
+        old_values = archive.get(element, [])
+        current_values = current.get(element, [])
+        merged = blank_series(day_count)
+        for index, value in enumerate(old_values[:day_count]):
+            merged[index] = value
+        for index, value in enumerate(current_values[:day_count]):
+            if value is not None:
+                merged[index] = value
+        archive[element] = merged
+    dates = [value for value in (archive.get("latest_date"), current.get("latest_date")) if value]
+    if dates:
+        archive["latest_date"] = max(dates)
+
+
 def ensure_current_year(payload: dict[str, Any], year: int, day_count: int) -> tuple[dict[str, Any], bool]:
     current = payload.setdefault("current_year", {})
     changed = False
     has_existing_series = any(isinstance(current.get(element), list) for element in ("max", "min"))
     if current.get("year") not in (None, year):
+        archive_current_year(payload, day_count)
         current.clear()
         current["year"] = year
         current["max"] = blank_series(day_count)
@@ -379,7 +400,15 @@ def update_station_file(
     if not path.exists():
         return False, None
     payload = load_json(path)
-    current, changed = ensure_current_year(payload, year, len(days))
+    active_year = payload.get("current_year", {}).get("year")
+    if isinstance(active_year, int) and year < active_year:
+        archive = payload.setdefault("years", {})
+        changed = str(year) not in archive
+        current = archive.setdefault(str(year), {
+            "year": year, "max": blank_series(len(days)), "min": blank_series(len(days)),
+        })
+    else:
+        current, changed = ensure_current_year(payload, year, len(days))
 
     for month, month_values in fetched.items():
         for day, values in month_values.items():
@@ -405,6 +434,48 @@ def update_station_file(
     if changed and not dry_run:
         dump_json(path, payload)
     return changed, latest_date
+
+
+def refresh_previous_december(
+    args: argparse.Namespace,
+    index_payload: dict[str, Any],
+    stations: list[Station],
+    days: list[dict[str, Any]],
+    day_index: dict[tuple[int, int], int],
+    year: int,
+) -> dict[str, Any] | None:
+    end = date(year - 1, 12, 31)
+    previous = index_payload.get("previous_year_observations", {})
+    if (
+        previous.get("required_latest_date") == end.isoformat()
+        and previous.get("freshness_ok") is True
+        and previous.get("required_station_count") == len(stations)
+    ):
+        return None
+
+    fetched, errors = fetch_all(
+        stations, end.year, [end.month], args.max_workers, args.timeout, args.user_agent, args.retries,
+    )
+    changed_count = 0
+    latest_dates = {}
+    for station in stations:
+        changed, latest_date = update_station_file(
+            station, args.station_dir, fetched.get(station.station_key, {}),
+            days, day_index, end.year, end, args.dry_run,
+        )
+        changed_count += int(changed)
+        latest_dates[station.station_key] = latest_date
+
+    result = {
+        "year": end.year,
+        "latest_date": max((value for value in latest_dates.values() if value), default=None),
+        **evaluate_freshness(stations, fetched, latest_dates, end),
+    }
+    if result != previous and args.station_limit is None:
+        index_payload["previous_year_observations"] = result
+        if not args.dry_run:
+            dump_json(args.index, index_payload)
+    return {**result, "changed_station_count": changed_count, "errors": errors}
 
 
 def update_index(
@@ -479,6 +550,11 @@ def main() -> None:
     days = list(index_payload.get("days", []))
     day_index = {(int(day["month"]), int(day["day"])): index for index, day in enumerate(days)}
     stations = load_stations(index_payload, args.station_limit)
+    previous_december = (
+        refresh_previous_december(args, index_payload, stations, days, day_index, year)
+        if args.require_through_yesterday and year == now.year and month == now.month == 1
+        else None
+    )
     fetched, errors = fetch_all(
         stations=stations,
         year=year,
@@ -514,7 +590,8 @@ def main() -> None:
         latest_dates=latest_dates,
         required_date=required_date,
     )
-    index_changed = update_index(
+    active_year = index_payload.get("current_year", {}).get("year")
+    index_changed = (active_year is None or year >= active_year) and update_index(
         index_path=args.index,
         index_payload=index_payload,
         year=year,
@@ -537,6 +614,8 @@ def main() -> None:
         "errors": errors,
         "dry_run": args.dry_run,
     }
+    if previous_december is not None:
+        summary["previous_december"] = previous_december
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if freshness["freshness_status"] == "official_missing_within_limit":
         missing_names = ", ".join(
@@ -556,6 +635,8 @@ def main() -> None:
             f"fresh_station_count={freshness['fresh_station_count']}/{len(stations)}, "
             f"official_missing_station_count={freshness['official_missing_station_count']}"
         )
+    if previous_december is not None and not previous_december["freshness_ok"]:
+        raise SystemExit(f"previous-year observations are stale: {previous_december['required_latest_date']}")
 
 
 if __name__ == "__main__":

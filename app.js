@@ -99,6 +99,7 @@ const state = {
   period: "30",
   backgroundPeriod: "30",
   selectedYear: "2025",
+  observationYear: null,
   showThresholdMarkers: true,
   showCurrentYear: false,
   showForecast: false,
@@ -214,8 +215,18 @@ function selectedYearSeries() {
   return state.stationData.years?.[state.selectedYear]?.[state.element] || null;
 }
 
+function observationOverlay() {
+  const current = state.stationData?.current_year;
+  if (!state.observationYear || state.observationYear === String(current?.year)) return current;
+  return state.stationData?.years?.[state.observationYear];
+}
+
+function observationOverlayYear() {
+  return state.observationYear || observationOverlay()?.year || state.data?.current_year?.year;
+}
+
 function currentYearSeries() {
-  return state.stationData.current_year?.[state.element] || null;
+  return observationOverlay()?.[state.element] || null;
 }
 
 function forecastRows() {
@@ -437,7 +448,9 @@ function setOverlayButtons() {
   refs.currentYearButton.classList.toggle("active", state.showCurrentYear);
   refs.forecastButton.classList.toggle("active", state.showForecast);
   refs.forecastButton.disabled = !forecastAvailable();
-  refs.currentYearButton.textContent = "今年の観測値を重ね表示";
+  refs.currentYearButton.textContent = state.observationYear
+    ? `${state.observationYear}年の観測値を重ね表示`
+    : "今年の観測値を重ね表示";
   if (freshness === "available") {
     const updateText = formatUpdateHour(forecastStation()?.report_date || state.forecastData?.meta?.generated_at);
     refs.forecastButton.textContent = "2週間気温予報を重ね表示";
@@ -488,7 +501,7 @@ function chartLegendVisibility(stats, layers, zoom) {
 }
 
 function updateLegend(visibility) {
-  const currentYear = state.stationData?.current_year?.year || state.data?.current_year?.year;
+  const currentYear = observationOverlayYear();
   const hasStats = visibility.range || visibility.p1090 || visibility.p2575 || visibility.mean || visibility.median;
   const hasSeriesOverlays = visibility.selectedYear || visibility.currentYear || visibility.forecast;
   const markerSharesStatsRow = visibility.thresholdMarkers && hasStats && !hasSeriesOverlays && !mobileChartMode();
@@ -538,9 +551,15 @@ function fillPeriods() {
   refs.backgroundPeriodSelect.replaceChildren(...makeOptions(state.backgroundPeriod));
 }
 
+function availableYears() {
+  return [...new Set([...state.data.meta.years.map(String), ...Object.keys(state.stationData?.years || {})])].sort();
+}
+
 function fillYears() {
+  const years = availableYears();
+  if (!years.includes(state.selectedYear)) state.selectedYear = String(state.data.meta.years.at(-1));
   refs.yearSelect.replaceChildren(
-    ...state.data.meta.years.map((year) => {
+    ...years.map((year) => {
       const option = document.createElement("option");
       option.value = String(year);
       option.textContent = `${year}年`;
@@ -830,16 +849,17 @@ function updateMeta() {
     : freshness === "stale"
       ? `｜2週間気温予報期限切れ ${updateTextMobile}`
       : "";
-  const latestDate = state.data.current_year?.latest_date || "なし";
+  const latestDate = observationOverlay()?.latest_date || "なし";
+  const observationLabel = state.observationYear ? `${state.observationYear}年実況` : "今年実況";
   const fullStatus = document.createElement("span");
   const compactStatus = document.createElement("span");
   const mobileStatus = document.createElement("span");
   fullStatus.className = "status-full";
   compactStatus.className = "status-compact";
   mobileStatus.className = "status-mobile";
-  fullStatus.textContent = `統計期間: ${meta.base_period}年 / 今年実況: ${latestDate}${forecastUpdateFull}`;
-  compactStatus.textContent = `統計 ${meta.base_period}年｜実況 ${latestDate}${forecastUpdateCompact}`;
-  mobileStatus.textContent = `統計${meta.base_period}｜実況${formatMonthDay(latestDate)}${forecastUpdateMobile}`;
+  fullStatus.textContent = `統計期間: ${meta.base_period}年 / ${observationLabel}: ${latestDate}${forecastUpdateFull}`;
+  compactStatus.textContent = `統計 ${meta.base_period}年｜${observationLabel} ${latestDate}${forecastUpdateCompact}`;
+  mobileStatus.textContent = `統計${meta.base_period}｜${observationLabel}${formatMonthDay(latestDate)}${forecastUpdateMobile}`;
   refs.datasetMeta.textContent = `${meta.base_period}年・気象台等${meta.station_count}地点`;
   refs.statusText.replaceChildren(fullStatus, compactStatus, mobileStatus);
   refs.statusText.setAttribute("aria-label", fullStatus.textContent);
@@ -856,6 +876,7 @@ function updateUrl() {
   params.set("bg", state.backgroundPeriod);
   if (!state.showThresholdMarkers) params.set("markers", "0");
   if (state.showCurrentYear) params.set("current", "1");
+  if (state.observationYear) params.set("obsYear", state.observationYear);
   if (state.showForecast) params.set("forecast", "1");
   if (state.collapsed.header) params.set("hideHeader", "1");
   if (state.collapsed.controls) params.set("hideControls", "1");
@@ -1066,7 +1087,7 @@ function drawThresholdMarkers(ctx, stats, xOf, yOf) {
 function chartPresentation(layers, zoom, legendVisibility) {
   const station = currentStation();
   const period = periodMeta(state.viewMode === "stats" ? state.period : state.backgroundPeriod);
-  const currentYear = state.stationData.current_year?.year || state.data.current_year?.year;
+  const currentYear = observationOverlayYear();
   const currentLabel = currentYear ? `${currentYear}年実況` : "今年実況";
   const focus = [
     state.viewMode === "stats"
@@ -1082,7 +1103,7 @@ function chartPresentation(layers, zoom, legendVisibility) {
       : `背景統計：${period.start_year}〜${period.end_year}年（${period.label}）`,
   ];
   if (layers.currentYear) {
-    const latestDate = state.stationData.current_year?.latest_date || state.data.current_year?.latest_date;
+    const latestDate = observationOverlay()?.latest_date;
     const latestLabel = latestFiniteDayLabel(currentYearSeries()) || formatMonthDay(latestDate);
     context.push(`実況：${latestLabel}まで`);
   }
@@ -1434,7 +1455,7 @@ function renderTooltip(event) {
     10〜90% ${formatTemp(valueAt(stats.p10, calendarIndex))}〜${formatTemp(valueAt(stats.p90, calendarIndex))}<br>
     過去MAX〜MIN ${formatTemp(valueAt(stats.max, calendarIndex))}〜${formatTemp(valueAt(stats.min, calendarIndex))}
     ${inCalendar && state.viewMode === "year" ? `<br>${state.selectedYear}年 ${formatTemp(yearValue)}` : ""}
-    ${inCalendar && state.showCurrentYear ? `<br>${state.data.current_year.year}年実況 ${formatTemp(currentValue)}` : ""}
+    ${inCalendar && state.showCurrentYear ? `<br>${observationOverlayYear()}年実況 ${formatTemp(currentValue)}` : ""}
     ${forecast ? `<br>2週間気温予報 ${formatTemp(forecast.value)}（${formatTemp(forecast.lower)}〜${formatTemp(forecast.upper)}）` : ""}
     ${markerLabels.length ? `<br>目安日 ${markerLabels.join(" / ")}` : ""}
   `;
@@ -1871,7 +1892,7 @@ async function init() {
   if (["stats", "year"].includes(params.get("mode"))) state.viewMode = params.get("mode");
   if (data.meta.periods.some((period) => period.key === params.get("period"))) state.period = params.get("period");
   if (data.meta.periods.some((period) => period.key === params.get("bg"))) state.backgroundPeriod = params.get("bg");
-  if (data.meta.years.includes(Number(params.get("year")))) state.selectedYear = params.get("year");
+  if (/^\d{4}$/.test(params.get("obsYear") || "")) state.observationYear = params.get("obsYear");
   state.showThresholdMarkers = params.get("markers") !== "0";
   state.showCurrentYear = params.get("current") === "1";
   state.showForecast = params.get("forecast") === "1";
@@ -1888,6 +1909,7 @@ async function init() {
     setChartZoom(0, maxDayIndex());
   }
   await loadStationData(state.stationKey);
+  if (availableYears().includes(params.get("year"))) state.selectedYear = params.get("year");
   const station = currentStation();
   state.region = station.region;
   fillRegions();
